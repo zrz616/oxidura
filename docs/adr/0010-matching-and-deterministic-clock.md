@@ -3,7 +3,7 @@
 **决定**：
 
 - **严格顺序 + 期望类型匹配**：`ctx` 维护游标，每个 await 点消费事件并要求类型（及 `activity_id` / `timer_id`）相符；不符即返回 `NonDeterminism { at_event_id, expected, actual }`。
-- **跳过白名单做成谓词** `is_command_correlated(event_type) -> bool`：`WorkflowTaskScheduled` / `Started` / `Completed` / `Failed` / `TimedOut`、`ActivityTaskStarted` 属于「引擎产物」，被跳过而不消费。
+- **跳过白名单做成谓词** `is_unawaited(event) -> bool`：判据是「有没有 await 会消费它」，不是「谁写进历史的」（`ActivityTaskScheduled` 同样是引擎物化的，但被活动 await 消费）。`WorkflowTaskScheduled` / `Started` / `Completed` / `Failed` / `TimedOut`、`ActivityTaskStarted` 没有 await 等，被跳过而不消费。（早期草稿叫 `is_command_correlated`；Temporal 词汇里的 command-correlated 恰是**被匹配**的那组，名字与集合相反，故改名。）
 - **AsyncEvent 分流**：`WorkflowExecutionSignaled` 这类**非需求驱动**的事件不由游标消费，游标经过时投入 ctx 的按名缓冲（D13）。
 - **确定性时钟**：`ctx.now()` = replay 边界里最后一条 `WorkflowTaskStarted.event_time`。`ctx.random()` / `uuid()` / `side_effect()` 的值落进 `MarkerRecorded`。
 - 禁止清单（写进 `concepts/determinism.md`，不设机制）：`HashMap` 迭代序、`std::time::Instant`/`SystemTime`、`rayon`、任何真实 I/O。

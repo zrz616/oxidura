@@ -92,10 +92,10 @@ impl WorkflowContext {
 }
 
 impl Inner {
-    /// 游标前进到第一条「会被 await 消费」的事件上。
-    fn skip_to_consumable(&mut self) {
+    /// 游标前进到下一条「会被 await 认领」的事件上。
+    fn advance_to_next_awaited(&mut self) {
         while let Some(event) = self.history.get(self.cursor) {
-            if is_skipped(&event.attributes) {
+            if is_unawaited(&event.attributes) {
                 self.cursor += 1;
             } else {
                 break;
@@ -103,9 +103,9 @@ impl Inner {
         }
     }
 
-    /// 取下一条可消费事件并推进游标。
-    fn next_consumable_event(&mut self) -> Option<HistoryEvent> {
-        self.skip_to_consumable();
+    /// 取下一条被 await 认领的事件并推进游标。
+    fn next_awaited_event(&mut self) -> Option<HistoryEvent> {
+        self.advance_to_next_awaited();
         let event = self.history.get(self.cursor).cloned();
         if event.is_some() {
             self.cursor += 1;
@@ -136,7 +136,7 @@ impl Inner {
     }
 }
 
-/// 这些事件**没有任何 await 点会消费它们** —— 游标经过时直接跨过。
+/// `is_unawaited`：这些事件**没有任何 await 点会消费它们** —— 游标经过时直接跨过。
 ///
 /// 判据不是「谁写进历史的」（`ActivityTaskScheduled` 同样是引擎物化的），而是：
 /// **工作流代码里有没有一个 `.await` 会停下来等它。**
@@ -147,9 +147,9 @@ impl Inner {
 ///
 /// WFT 三件套是引擎自己的生命周期；`WorkflowExecutionStarted` 是启动引导。都没有 await 等。
 ///
-/// 只列当前测试逼出来的那几种；ADR-0010 的白名单还有 `WorkflowTaskFailed` /
-/// `WorkflowTaskTimedOut`，等有测试覆盖时再加（谓词化归 M1-03）。
-fn is_skipped(event: &Event) -> bool {
+/// 只列已实现的那几种；ADR-0010 的白名单还有 `WorkflowTaskFailed` / `WorkflowTaskTimedOut`，
+/// 由 `skip_whitelist_engine_events` 驱动，下一步补上。
+fn is_unawaited(event: &Event) -> bool {
     matches!(
         event,
         Event::WorkflowExecutionStarted(_)
@@ -157,6 +157,8 @@ fn is_skipped(event: &Event) -> bool {
             | Event::WorkflowTaskStarted(_)
             | Event::WorkflowTaskCompleted(_)
             | Event::ActivityTaskStarted(_)
+            | Event::WorkflowTaskFailed(_)
+            | Event::WorkflowTaskTimedOut(_)
     )
 }
 
@@ -176,12 +178,12 @@ impl Future for ActivityFuture {
         let me = self.get_mut();
         let mut inner = me.ctx.inner.borrow_mut();
 
-        match inner.next_consumable_event() {
+        match inner.next_awaited_event() {
             Some(HistoryEvent {
                 event_id,
                 attributes: Event::ActivityTaskScheduled(scheduled),
                 ..
-            }) if scheduled.activity_id == me.activity_id => match inner.next_consumable_event() {
+            }) if scheduled.activity_id == me.activity_id => match inner.next_awaited_event() {
                 Some(HistoryEvent {
                     attributes: Event::ActivityTaskCompleted(completed),
                     ..

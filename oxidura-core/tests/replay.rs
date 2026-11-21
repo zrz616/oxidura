@@ -7,11 +7,14 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use oxidura_core::WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
 use oxidura_core::command::{Command, CompleteWorkflowExecutionAttrs, ScheduleActivityTaskAttrs};
 use oxidura_core::event::{
-    ActivityTaskCompletedAttrs, ActivityTaskStartedAttrs, Event, HistoryEvent,
-    WorkflowExecutionStartedAttrs, WorkflowTaskCompletedAttrs, WorkflowTaskScheduledAttrs,
-    WorkflowTaskStartedAttrs,
+    ActivityTaskCompletedAttrs, ActivityTaskScheduledAttrs, ActivityTaskStartedAttrs, Event,
+    HistoryEvent, WorkflowExecutionStartedAttrs, WorkflowTaskCompletedAttrs,
+    WorkflowTaskFailedAttrs, WorkflowTaskScheduledAttrs, WorkflowTaskStartedAttrs,
+    WorkflowTaskTimedOutAttrs,
 };
-use oxidura_core::{Payload, ReplayOutcome, ReplayTaskError, WfError, apply_commands, replay};
+use oxidura_core::{
+    Failure, Payload, ReplayOutcome, ReplayTaskError, TimeoutType, WfError, apply_commands, replay,
+};
 use serde_json::json;
 
 fn now() -> DateTime<Utc> {
@@ -484,4 +487,121 @@ fn workflow_panic_becomes_workflow_task_failure() {
             cause: WorkflowWorkerUnhandledFailure
         })
     );
+}
+
+/// 构造「WFT 失败/超时一次 → 重试 → 提交活动 → 往返 → 新边界」的历史。
+///
+/// `outcome` 是事件 4（两种结局都只占一条事件），所以失败与超时共用同一布局。
+/// 注释约定：跳过 = `is_unawaited` 为真；消费 = 由某个 await 点核对。
+fn history_with_wft_outcome(outcome: Event) -> Vec<HistoryEvent> {
+    let t1 = now();
+    let t2 = t1 + Duration::seconds(30);
+
+    vec![
+        wf_started(1, t1),     // 跳过：启动引导，没有 await 等它
+        wft_scheduled(2, t1),  // 跳过：WFT 生命周期
+        wft_started(3, t1, 2), // 跳过：WFT 生命周期
+        // 跳过：失败/超时的 WFT 记账 —— 被测的那一条。
+        event(4, t1, outcome),
+        wft_scheduled(5, t1),  // 跳过：重试
+        wft_started(6, t1, 5), // 跳过：重试
+        // 跳过：提交命令的 WFT；命令本身由事件 8 认领。
+        event(
+            7,
+            t1,
+            Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+                scheduled_event_id: 5,
+                started_event_id: 6,
+                identity: "worker".to_string(),
+            })),
+        ),
+        // 消费：`execute_activity("charge").await` 核对 activity_id == "0"。
+        event(
+            8,
+            t1,
+            Event::ActivityTaskScheduled(Box::new(ActivityTaskScheduledAttrs {
+                activity_id: "0".to_string(),
+                activity_type: "charge".to_string(),
+                task_queue: "activities".to_string(),
+                input: json!("order-42"),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                heartbeat_timeout: None,
+                workflow_task_completed_event_id: 7,
+            })),
+        ),
+        // 跳过：activity worker 认领；没有 await 等它。
+        event(
+            9,
+            t1,
+            Event::ActivityTaskStarted(Box::new(ActivityTaskStartedAttrs {
+                scheduled_event_id: 8,
+                identity: "activity-worker".to_string(),
+                attempt: 1,
+                last_failure: None,
+            })),
+        ),
+        // 消费：同一个 await 核对 scheduled_event_id == 8，取回 "charged"。
+        event(
+            10,
+            t2,
+            Event::ActivityTaskCompleted(Box::new(ActivityTaskCompletedAttrs {
+                result: json!("charged"),
+                scheduled_event_id: 8,
+                started_event_id: 9,
+                identity: "activity-worker".to_string(),
+            })),
+        ),
+        wft_scheduled(11, t2), // 跳过：下一轮调度
+        // 跳过：本轮重放边界；`ctx.now()` 取它的 event_time（`WorkflowContext::new`）。
+        wft_started(12, t2, 11),
+    ]
+}
+
+fn assert_engine_event_skipped(history: &[HistoryEvent]) {
+    let result = replay(history, 10, |ctx| async move {
+        ctx.execute_activity("charge", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!("done"))
+    });
+
+    assert_eq!(
+        result,
+        Ok(ReplayOutcome::Completed(vec![
+            Command::CompleteWorkflowExecution(Box::new(CompleteWorkflowExecutionAttrs {
+                result: json!("done"),
+            })),
+        ])),
+        "引擎事件应当被跨过，活动结果照常回到 await 点"
+    );
+}
+
+#[test]
+fn skip_whitelist_workflow_task_failed() {
+    let history = history_with_wft_outcome(Event::WorkflowTaskFailed(Box::new(
+        WorkflowTaskFailedAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            cause: WorkflowWorkerUnhandledFailure,
+            failure: Failure {
+                message: "worker crashed".to_string(),
+            },
+            identity: "worker".to_string(),
+        },
+    )));
+
+    assert_engine_event_skipped(&history);
+}
+
+#[test]
+fn skip_whitelist_workflow_task_timed_out() {
+    let history = history_with_wft_outcome(Event::WorkflowTaskTimedOut(Box::new(
+        WorkflowTaskTimedOutAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            timeout_type: TimeoutType::StartToClose,
+        },
+    )));
+
+    assert_engine_event_skipped(&history);
 }

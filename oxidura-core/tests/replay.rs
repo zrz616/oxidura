@@ -606,8 +606,10 @@ fn skip_whitelist_workflow_task_timed_out() {
     assert_engine_event_skipped(&history);
 }
 
-#[test]
-fn nondeterminism_reordered_activities() {
+/// 旧代码两轮：charge（位置 0）→ notify（位置 1）。
+///
+/// 事件 1–15；事件 5 是 charge 的 `ActivityTaskScheduled`，事件 11 是 notify 的。
+fn two_round_history() -> Vec<HistoryEvent> {
     let t1 = now();
     let t2 = t1 + Duration::seconds(30);
     let t3 = t1 + Duration::seconds(60);
@@ -654,7 +656,7 @@ fn nondeterminism_reordered_activities() {
         })),
     ));
 
-    // 第二轮：notify （id 1）
+    // 第二轮：notify（位置 1）。
     history.push(wft_scheduled(8, t2));
     history.push(wft_started(9, t2, 8));
     history.push(event(
@@ -698,9 +700,15 @@ fn nondeterminism_reordered_activities() {
         })),
     ));
 
-    // 本轮边界
     history.push(wft_scheduled(14, t3));
     history.push(wft_started(15, t3, 14));
+
+    history
+}
+
+#[test]
+fn nondeterminism_reordered_activities() {
+    let history = two_round_history();
 
     let result = replay(&history, 3, |ctx| async move {
         let first = ctx.execute_activity("notify", json!("order-42")).await?;
@@ -715,6 +723,28 @@ fn nondeterminism_reordered_activities() {
         ),
         "第一个 await 期望 notify(id 0)，历史在事件 5 是 charge(id 0)；得到 {result:?}"
     )
+}
+
+#[test]
+fn nondeterminism_removed_activity() {
+    let history = two_round_history();
+
+    // 新代码把第二个活动删了：只调 charge 就闭合。
+    let result = replay(&history, 10, |ctx| async move {
+        ctx.execute_activity("charge", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!(null))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism {
+                at_event_id: 11,
+                ..
+            })
+        ),
+        "charge 消费完后，事件 11 的 notify 还没被消费；得到 {result:?}"
+    );
 }
 
 #[test]

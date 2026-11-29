@@ -94,6 +94,11 @@ impl WorkflowContext {
         !self.inner.borrow().commands.is_empty()
     }
 
+    /// 取下一条尚未被 await 消费的事件（跳过引擎记账）；闭合时用来发现残留历史。
+    pub(crate) fn next_unconsumed_event(&self) -> Option<HistoryEvent> {
+        self.inner.borrow_mut().next_awaited_event()
+    }
+
     /// 取走本轮命令（`Blocked` 时交出；交出后 ctx 不再被使用）。
     pub(crate) fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.inner.borrow_mut().commands)

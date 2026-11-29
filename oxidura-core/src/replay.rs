@@ -87,6 +87,13 @@ where
                         if inspector.has_pending_commands() {
                             return Err(ReplayTaskError::PendingCommandAtClose);
                         }
+                        if let Some(event) = inspector.next_unconsumed_event() {
+                            return Err(ReplayTaskError::NonDeterminism {
+                                at_event_id: event.event_id,
+                                expected: "workflow closed with all events consumed".to_string(),
+                                actual: format!("unconsumed {:?}", event.attributes.event_type()),
+                            });
+                        }
                         return Ok(ReplayOutcome::Completed(vec![
                             Command::CompleteWorkflowExecution(Box::new(
                                 CompleteWorkflowExecutionAttrs { result },

@@ -772,3 +772,28 @@ fn activities_poll_is_idempotent() {
         "同一个 ActivityFuture 被 poll 两次只登记一条命令"
     )
 }
+
+#[test]
+fn replay_blocks_and_emits_start_timer() {
+    let t1 = now();
+    let history = minimal_fixture(1, t1);
+
+    let outcome = replay(&history, 10, |ctx| async move {
+        let _ = ctx.sleep(std::time::Duration::from_secs(30)).await;
+        Ok::<Payload, WfError>(json!(null))
+    })
+    .unwrap();
+
+    let ReplayOutcome::Blocked(commands) = outcome else {
+        panic!("没有 timer 历史，应当 Blocked，得到 {outcome:?}");
+    };
+    assert_eq!(commands.len(), 1, "应当正好登记一条命令");
+    let Command::StartTimer(timer) = &commands[0] else {
+        panic!("应当是 StartTimer，得到 {:?}", commands[0]);
+    };
+    assert_eq!(timer.timer_id, "0", "timer_id 由每轮 seq 派生");
+    assert_eq!(
+        timer.start_to_fire_timeout,
+        std::time::Duration::from_secs(30)
+    );
+}

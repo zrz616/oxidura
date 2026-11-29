@@ -7,7 +7,7 @@ use std::task::{Context as TaskContext, Poll};
 
 use chrono::{DateTime, Utc};
 
-use crate::command::ScheduleActivityTaskAttrs;
+use crate::command::{ScheduleActivityTaskAttrs, StartTimerAttrs};
 use crate::event::{Event, HistoryEvent};
 use crate::{Command, Payload};
 
@@ -89,6 +89,21 @@ impl WorkflowContext {
         }
     }
 
+    pub fn sleep(&self, duration: std::time::Duration) -> SleepFuture {
+        let timer_id = {
+            let mut inner = self.inner.borrow_mut();
+            let timer_id = inner.seq.to_string();
+            inner.seq += 1;
+            timer_id
+        };
+
+        SleepFuture {
+            ctx: self.clone(),
+            timer_id,
+            duration,
+        }
+    }
+
     /// 本轮是否有未决命令 —— 直接读字段，不克隆缓冲。
     pub(crate) fn has_pending_commands(&self) -> bool {
         !self.inner.borrow().commands.is_empty()
@@ -161,6 +176,14 @@ impl Inner {
                 heartbeat_timeout: None,
             },
         )));
+    }
+
+    fn register_timer(&mut self, timer_id: &str, duration: std::time::Duration) {
+        self.commands
+            .push(Command::StartTimer(Box::new(StartTimerAttrs {
+                timer_id: timer_id.to_string(),
+                start_to_fire_timeout: duration,
+            })));
     }
 }
 
@@ -246,6 +269,32 @@ impl Future for ActivityFuture {
                     message: "non-deterministic replay".to_string(),
                 }))
             }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SleepFuture {
+    ctx: WorkflowContext,
+    timer_id: String,
+    duration: std::time::Duration,
+}
+
+impl Future for SleepFuture {
+    // `sleep` 不产生值，也不向 workflow 报错：timer 到点就是到点。
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let me = self.get_mut();
+        let mut inner = me.ctx.inner.borrow_mut();
+
+        match inner.next_awaited_event() {
+            // 历史耗尽 = 我们领先于历史：登记 StartTimer 并停在 Pending。
+            None => {
+                inner.register_timer(&me.timer_id, me.duration);
+                Poll::Pending
+            }
+            Some(event) => todo!("timer 匹配还没实现：{event:?}"),
         }
     }
 }

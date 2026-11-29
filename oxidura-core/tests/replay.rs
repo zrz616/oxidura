@@ -605,3 +605,140 @@ fn skip_whitelist_workflow_task_timed_out() {
 
     assert_engine_event_skipped(&history);
 }
+
+#[test]
+fn nondeterminism_reordered_activities() {
+    let t1 = now();
+    let t2 = t1 + Duration::seconds(30);
+    let t3 = t1 + Duration::seconds(60);
+
+    let mut history = minimal_fixture(1, t1);
+    history.push(event(
+        4,
+        t1,
+        Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            identity: "worker".to_string(),
+        })),
+    ));
+    let charge = Command::ScheduleActivityTask(Box::new(ScheduleActivityTaskAttrs {
+        activity_id: "0".to_string(),
+        activity_type: "charge".to_string(),
+        task_queue: "activities".to_string(),
+        input: json!("order-42"),
+        schedule_to_close_timeout: None,
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: None,
+        heartbeat_timeout: None,
+    }));
+    history.extend(apply_commands(4, 4, t1, &[charge]));
+    history.push(event(
+        6,
+        t1,
+        Event::ActivityTaskStarted(Box::new(ActivityTaskStartedAttrs {
+            scheduled_event_id: 5,
+            identity: "activities-worker".to_string(),
+            attempt: 1,
+            last_failure: None,
+        })),
+    ));
+    history.push(event(
+        7,
+        t2,
+        Event::ActivityTaskCompleted(Box::new(ActivityTaskCompletedAttrs {
+            result: json!("charged"),
+            scheduled_event_id: 5,
+            started_event_id: 6,
+            identity: "activities-worker".to_string(),
+        })),
+    ));
+
+    // 第二轮：notify （id 1）
+    history.push(wft_scheduled(8, t2));
+    history.push(wft_started(9, t2, 8));
+    history.push(event(
+        10,
+        t2,
+        Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+            scheduled_event_id: 8,
+            started_event_id: 9,
+            identity: "worker".to_string(),
+        })),
+    ));
+    let notify = Command::ScheduleActivityTask(Box::new(ScheduleActivityTaskAttrs {
+        activity_id: "1".to_string(),
+        activity_type: "notify".to_string(),
+        task_queue: "activities".to_string(),
+        input: json!("order-42"),
+        schedule_to_close_timeout: None,
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: None,
+        heartbeat_timeout: None,
+    }));
+    history.extend(apply_commands(10, 10, t2, &[notify]));
+    history.push(event(
+        12,
+        t2,
+        Event::ActivityTaskStarted(Box::new(ActivityTaskStartedAttrs {
+            scheduled_event_id: 11,
+            identity: "activities-worker".to_string(),
+            attempt: 1,
+            last_failure: None,
+        })),
+    ));
+    history.push(event(
+        13,
+        t3,
+        Event::ActivityTaskCompleted(Box::new(ActivityTaskCompletedAttrs {
+            result: json!("notified"),
+            scheduled_event_id: 11,
+            started_event_id: 12,
+            identity: "activities-worker".to_string(),
+        })),
+    ));
+
+    // 本轮边界
+    history.push(wft_scheduled(14, t3));
+    history.push(wft_started(15, t3, 14));
+
+    let result = replay(&history, 3, |ctx| async move {
+        let first = ctx.execute_activity("notify", json!("order-42")).await?;
+        let second = ctx.execute_activity("charge", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!({"notify": first, "charge": second}))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism { at_event_id: 5, .. }),
+        ),
+        "第一个 await 期望 notify(id 0)，历史在事件 5 是 charge(id 0)；得到 {result:?}"
+    )
+}
+
+#[test]
+fn activities_poll_is_idempotent() {
+    let t1 = now();
+    let history = minimal_fixture(1, t1);
+    let outcome = replay(&history, 10, |ctx| async move {
+        let mut act = pin!(ctx.execute_activity("charge", json!("order-42")));
+        std::future::poll_fn(|cx| {
+            let _ = act.as_mut().poll(cx);
+            let _ = act.as_mut().poll(cx);
+            Poll::<()>::Pending
+        })
+        .await;
+        Ok::<Payload, WfError>(json!(null))
+    })
+    .unwrap();
+
+    let ReplayOutcome::Blocked(commands) = outcome else {
+        panic!("应当 Blocked，得到 {outcome:?}")
+    };
+    assert_eq!(
+        commands.len(),
+        1,
+        "同一个 ActivityFuture 被 poll 两次只登记一条命令"
+    )
+}

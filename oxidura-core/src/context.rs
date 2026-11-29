@@ -23,6 +23,13 @@ pub struct WorkflowContext {
     inner: Rc<RefCell<Inner>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NonDeterminism {
+    pub at_event_id: i64,
+    pub expected: String,
+    pub actual: String,
+}
+
 /// 一轮重放的内部状态。
 #[derive(Debug)]
 pub(crate) struct Inner {
@@ -31,6 +38,7 @@ pub(crate) struct Inner {
     commands: Vec<Command>,
     seq: usize,
     now: DateTime<Utc>,
+    nondeterminism: Option<NonDeterminism>,
 }
 
 impl WorkflowContext {
@@ -52,6 +60,7 @@ impl WorkflowContext {
                 commands: Vec::new(),
                 seq: 0,
                 now,
+                nondeterminism: None,
             })),
         }
     }
@@ -89,9 +98,23 @@ impl WorkflowContext {
     pub(crate) fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.inner.borrow_mut().commands)
     }
+
+    pub(crate) fn take_nondeterminism(&self) -> Option<NonDeterminism> {
+        self.inner.borrow_mut().nondeterminism.take()
+    }
 }
 
 impl Inner {
+    fn record_nondeterminism(&mut self, at_event_id: i64, expected: String, actual: String) {
+        if self.nondeterminism.is_none() {
+            self.nondeterminism = Some(NonDeterminism {
+                at_event_id,
+                expected,
+                actual,
+            })
+        }
+    }
+
     /// 游标前进到下一条「会被 await 认领」的事件上。
     fn advance_to_next_awaited(&mut self) {
         while let Some(event) = self.history.get(self.cursor) {
@@ -178,24 +201,45 @@ impl Future for ActivityFuture {
         let me = self.get_mut();
         let mut inner = me.ctx.inner.borrow_mut();
 
-        match inner.next_awaited_event() {
-            Some(HistoryEvent {
+        // 历史耗尽 = 我们领先于历史：登记命令（幂等）并停在 Pending。
+        let Some(next) = inner.next_awaited_event() else {
+            if !inner.has_activity_command(&me.activity_id) {
+                inner.register_activity(&me.activity_id, &me.activity_type, me.input.clone());
+            }
+            return Poll::Pending;
+        };
+
+        match next {
+            HistoryEvent {
                 event_id,
                 attributes: Event::ActivityTaskScheduled(scheduled),
                 ..
-            }) if scheduled.activity_id == me.activity_id => match inner.next_awaited_event() {
-                Some(HistoryEvent {
-                    attributes: Event::ActivityTaskCompleted(completed),
-                    ..
-                }) if completed.scheduled_event_id == event_id => Poll::Ready(Ok(completed.result)),
-                other => unimplemented!("M1-02 只处理成功的活动往返：{other:?}"),
-            },
-            // 没有可消费的历史 → 登记命令（幂等）并停在 Pending。
-            _ => {
-                if !inner.has_activity_command(&me.activity_id) {
-                    inner.register_activity(&me.activity_id, &me.activity_type, me.input.clone());
+            } if scheduled.activity_id == me.activity_id
+                && scheduled.activity_type == me.activity_type =>
+            {
+                match inner.next_awaited_event() {
+                    Some(HistoryEvent {
+                        attributes: Event::ActivityTaskCompleted(completed),
+                        ..
+                    }) if completed.scheduled_event_id == event_id => {
+                        Poll::Ready(Ok(completed.result))
+                    }
+                    other => unimplemented!("M1-02 只处理成功的活动往返：{other:?}"),
                 }
-                Poll::Pending
+            }
+            // 有事件，但不是期望的 ActivityTaskScheduled(id, type) → 非确定性。
+            other => {
+                inner.record_nondeterminism(
+                    other.event_id,
+                    format!(
+                        "ScheduleActivityTask({}, id {})",
+                        me.activity_type, me.activity_id
+                    ),
+                    format!("{:?}", other.attributes.event_type()),
+                );
+                Poll::Ready(Err(WfError {
+                    message: "non-deterministic replay".to_string(),
+                }))
             }
         }
     }

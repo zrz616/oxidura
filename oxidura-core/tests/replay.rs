@@ -8,9 +8,9 @@ use oxidura_core::WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
 use oxidura_core::command::{Command, CompleteWorkflowExecutionAttrs, ScheduleActivityTaskAttrs};
 use oxidura_core::event::{
     ActivityTaskCompletedAttrs, ActivityTaskScheduledAttrs, ActivityTaskStartedAttrs, Event,
-    HistoryEvent, WorkflowExecutionStartedAttrs, WorkflowTaskCompletedAttrs,
-    WorkflowTaskFailedAttrs, WorkflowTaskScheduledAttrs, WorkflowTaskStartedAttrs,
-    WorkflowTaskTimedOutAttrs,
+    HistoryEvent, TimerFiredAttrs, TimerStartedAttrs, WorkflowExecutionStartedAttrs,
+    WorkflowTaskCompletedAttrs, WorkflowTaskFailedAttrs, WorkflowTaskScheduledAttrs,
+    WorkflowTaskStartedAttrs, WorkflowTaskTimedOutAttrs,
 };
 use oxidura_core::{
     Failure, Payload, ReplayOutcome, ReplayTaskError, TimeoutType, WfError, apply_commands, replay,
@@ -795,5 +795,55 @@ fn replay_blocks_and_emits_start_timer() {
     assert_eq!(
         timer.start_to_fire_timeout,
         std::time::Duration::from_secs(30)
+    );
+}
+
+#[test]
+fn replay_consumes_timer() {
+    let t1 = now();
+    let t2 = t1 + Duration::seconds(30);
+
+    let mut history = minimal_fixture(1, t1);
+    history.push(event(
+        4,
+        t1,
+        Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            identity: "worker".to_string(),
+        })),
+    ));
+    history.push(event(
+        5,
+        t1,
+        Event::TimerStarted(Box::new(TimerStartedAttrs {
+            timer_id: "0".to_string(),
+            start_to_fire_timeout: std::time::Duration::from_secs(30),
+            workflow_task_completed_event_id: 4,
+        })),
+    ));
+    history.push(event(
+        6,
+        t2,
+        Event::TimerFired(Box::new(TimerFiredAttrs {
+            timer_id: "0".to_string(),
+            started_event_id: 5,
+        })),
+    ));
+    history.push(wft_scheduled(7, t2));
+    history.push(wft_started(8, t2, 7));
+
+    let result = replay(&history, 10, |ctx| async move {
+        ctx.sleep(std::time::Duration::from_secs(30)).await;
+        Ok::<Payload, WfError>(json!("done"))
+    });
+
+    assert_eq!(
+        result,
+        Ok(ReplayOutcome::Completed(vec![
+            Command::CompleteWorkflowExecution(Box::new(CompleteWorkflowExecutionAttrs {
+                result: json!("done"),
+            })),
+        ]))
     );
 }

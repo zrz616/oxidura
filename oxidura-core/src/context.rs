@@ -294,7 +294,18 @@ impl Future for SleepFuture {
                 inner.register_timer(&me.timer_id, me.duration);
                 Poll::Pending
             }
-            Some(event) => todo!("timer 匹配还没实现：{event:?}"),
+            Some(HistoryEvent {
+                event_id,
+                attributes: Event::TimerStarted(started),
+                ..
+            }) if started.timer_id == me.timer_id => match inner.next_awaited_event() {
+                Some(HistoryEvent {
+                    attributes: Event::TimerFired(fired),
+                    ..
+                }) if fired.started_event_id == event_id => Poll::Ready(()),
+                other => todo!("timer 结果不匹配：{other:?}"),
+            },
+            other => todo!("timer 匹配失败：{other:?}"),
         }
     }
 }

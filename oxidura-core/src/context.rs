@@ -140,10 +140,22 @@ impl Inner {
         while let Some(event) = self.history.get(self.cursor) {
             if is_unawaited(&event.attributes) {
                 self.cursor += 1;
+            } else if is_async_event(&event.attributes) {
+                self.route_async_event(self.cursor);
+                self.cursor += 1;
             } else {
                 break;
             }
         }
+    }
+
+    /// AsyncEvent 分流点（ADR-0010、D13）：不消费，投入 ctx 的按名缓冲。
+    ///
+    /// P5 的 `WorkflowExecutionSignaled` 接入后在这里实现。
+    fn route_async_event(&mut self, event_index: usize) {
+        todo!(
+            "P5：把 history[{event_index}] 按 signal_name 投入 ctx 的按名缓冲，供 wait_signal 拉取"
+        )
     }
 
     /// 取下一条被 await 认领的事件并推进游标。
@@ -196,10 +208,8 @@ impl Inner {
 /// - `ActivityTaskStarted` → 没人等 → 跳过；
 /// - `ActivityTaskCompleted` → 要**消费**：拿结果。
 ///
-/// WFT 三件套是引擎自己的生命周期；`WorkflowExecutionStarted` 是启动引导。都没有 await 等。
-///
-/// 只列已实现的那几种；ADR-0010 的白名单还有 `WorkflowTaskFailed` / `WorkflowTaskTimedOut`，
-/// 由 `skip_whitelist_engine_events` 驱动，下一步补上。
+/// WFT 生命周期（`Scheduled` / `Started` / `Completed` / `Failed` / `TimedOut`）、
+/// `WorkflowExecutionStarted`（启动引导）与 `ActivityTaskStarted` 都是引擎记账，没有 await 等。
 fn is_unawaited(event: &Event) -> bool {
     matches!(
         event,
@@ -211,6 +221,14 @@ fn is_unawaited(event: &Event) -> bool {
             | Event::WorkflowTaskFailed(_)
             | Event::WorkflowTaskTimedOut(_)
     )
+}
+
+/// `is_async_event`：**非需求驱动**的事件（signal 等）—— 没有任何 await 会等它。
+///
+/// 游标遇到它不消费，而是分流进 ctx 的按名缓冲（ADR-0010、D13）。M1 的事件子集里还没有这类
+/// 事件（`WorkflowExecutionSignaled` 属 P5），所以恒为 false；P5 在这里列出它们。
+fn is_async_event(_event: &Event) -> bool {
+    false
 }
 
 /// `ctx.execute_activity(...)` 返回的 future。

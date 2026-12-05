@@ -7,7 +7,7 @@ use std::task::{Context as TaskContext, Poll};
 
 use chrono::{DateTime, Utc};
 
-use crate::command::ScheduleActivityTaskAttrs;
+use crate::command::{ScheduleActivityTaskAttrs, StartTimerAttrs};
 use crate::event::{Event, HistoryEvent};
 use crate::{Command, Payload};
 
@@ -23,6 +23,13 @@ pub struct WorkflowContext {
     inner: Rc<RefCell<Inner>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NonDeterminism {
+    pub at_event_id: i64,
+    pub expected: String,
+    pub actual: String,
+}
+
 /// 一轮重放的内部状态。
 #[derive(Debug)]
 pub(crate) struct Inner {
@@ -31,6 +38,7 @@ pub(crate) struct Inner {
     commands: Vec<Command>,
     seq: usize,
     now: DateTime<Utc>,
+    nondeterminism: Option<NonDeterminism>,
 }
 
 impl WorkflowContext {
@@ -52,6 +60,7 @@ impl WorkflowContext {
                 commands: Vec::new(),
                 seq: 0,
                 now,
+                nondeterminism: None,
             })),
         }
     }
@@ -80,22 +89,59 @@ impl WorkflowContext {
         }
     }
 
+    pub fn sleep(&self, duration: std::time::Duration) -> SleepFuture {
+        let timer_id = {
+            let mut inner = self.inner.borrow_mut();
+            let timer_id = inner.seq.to_string();
+            inner.seq += 1;
+            timer_id
+        };
+
+        SleepFuture {
+            ctx: self.clone(),
+            timer_id,
+            duration,
+        }
+    }
+
     /// 本轮是否有未决命令 —— 直接读字段，不克隆缓冲。
     pub(crate) fn has_pending_commands(&self) -> bool {
         !self.inner.borrow().commands.is_empty()
+    }
+
+    /// 取下一条尚未被 await 消费的事件（跳过引擎记账）；闭合时用来发现残留历史。
+    pub(crate) fn next_unconsumed_event(&self) -> Option<HistoryEvent> {
+        self.inner.borrow_mut().next_awaited_event()
     }
 
     /// 取走本轮命令（`Blocked` 时交出；交出后 ctx 不再被使用）。
     pub(crate) fn take_commands(&self) -> Vec<Command> {
         std::mem::take(&mut self.inner.borrow_mut().commands)
     }
+
+    pub(crate) fn take_nondeterminism(&self) -> Option<NonDeterminism> {
+        self.inner.borrow_mut().nondeterminism.take()
+    }
 }
 
 impl Inner {
-    /// 游标前进到第一条「会被 await 消费」的事件上。
-    fn skip_to_consumable(&mut self) {
+    fn record_nondeterminism(&mut self, at_event_id: i64, expected: String, actual: String) {
+        if self.nondeterminism.is_none() {
+            self.nondeterminism = Some(NonDeterminism {
+                at_event_id,
+                expected,
+                actual,
+            })
+        }
+    }
+
+    /// 游标前进到下一条「会被 await 认领」的事件上。
+    fn advance_to_next_awaited(&mut self) {
         while let Some(event) = self.history.get(self.cursor) {
-            if is_skipped(&event.attributes) {
+            if is_unawaited(&event.attributes) {
+                self.cursor += 1;
+            } else if is_async_event(&event.attributes) {
+                self.route_async_event(self.cursor);
                 self.cursor += 1;
             } else {
                 break;
@@ -103,9 +149,18 @@ impl Inner {
         }
     }
 
-    /// 取下一条可消费事件并推进游标。
-    fn next_consumable_event(&mut self) -> Option<HistoryEvent> {
-        self.skip_to_consumable();
+    /// AsyncEvent 分流点（ADR-0010、D13）：不消费，投入 ctx 的按名缓冲。
+    ///
+    /// P5 的 `WorkflowExecutionSignaled` 接入后在这里实现。
+    fn route_async_event(&mut self, event_index: usize) {
+        todo!(
+            "P5：把 history[{event_index}] 按 signal_name 投入 ctx 的按名缓冲，供 wait_signal 拉取"
+        )
+    }
+
+    /// 取下一条被 await 认领的事件并推进游标。
+    fn next_awaited_event(&mut self) -> Option<HistoryEvent> {
+        self.advance_to_next_awaited();
         let event = self.history.get(self.cursor).cloned();
         if event.is_some() {
             self.cursor += 1;
@@ -134,9 +189,17 @@ impl Inner {
             },
         )));
     }
+
+    fn register_timer(&mut self, timer_id: &str, duration: std::time::Duration) {
+        self.commands
+            .push(Command::StartTimer(Box::new(StartTimerAttrs {
+                timer_id: timer_id.to_string(),
+                start_to_fire_timeout: duration,
+            })));
+    }
 }
 
-/// 这些事件**没有任何 await 点会消费它们** —— 游标经过时直接跨过。
+/// `is_unawaited`：这些事件**没有任何 await 点会消费它们** —— 游标经过时直接跨过。
 ///
 /// 判据不是「谁写进历史的」（`ActivityTaskScheduled` 同样是引擎物化的），而是：
 /// **工作流代码里有没有一个 `.await` 会停下来等它。**
@@ -145,11 +208,9 @@ impl Inner {
 /// - `ActivityTaskStarted` → 没人等 → 跳过；
 /// - `ActivityTaskCompleted` → 要**消费**：拿结果。
 ///
-/// WFT 三件套是引擎自己的生命周期；`WorkflowExecutionStarted` 是启动引导。都没有 await 等。
-///
-/// 只列当前测试逼出来的那几种；ADR-0010 的白名单还有 `WorkflowTaskFailed` /
-/// `WorkflowTaskTimedOut`，等有测试覆盖时再加（谓词化归 M1-03）。
-fn is_skipped(event: &Event) -> bool {
+/// WFT 生命周期（`Scheduled` / `Started` / `Completed` / `Failed` / `TimedOut`）、
+/// `WorkflowExecutionStarted`（启动引导）与 `ActivityTaskStarted` 都是引擎记账，没有 await 等。
+fn is_unawaited(event: &Event) -> bool {
     matches!(
         event,
         Event::WorkflowExecutionStarted(_)
@@ -157,7 +218,17 @@ fn is_skipped(event: &Event) -> bool {
             | Event::WorkflowTaskStarted(_)
             | Event::WorkflowTaskCompleted(_)
             | Event::ActivityTaskStarted(_)
+            | Event::WorkflowTaskFailed(_)
+            | Event::WorkflowTaskTimedOut(_)
     )
+}
+
+/// `is_async_event`：**非需求驱动**的事件（signal 等）—— 没有任何 await 会等它。
+///
+/// 游标遇到它不消费，而是分流进 ctx 的按名缓冲（ADR-0010、D13）。M1 的事件子集里还没有这类
+/// 事件（`WorkflowExecutionSignaled` 属 P5），所以恒为 false；P5 在这里列出它们。
+fn is_async_event(_event: &Event) -> bool {
+    false
 }
 
 /// `ctx.execute_activity(...)` 返回的 future。
@@ -176,23 +247,95 @@ impl Future for ActivityFuture {
         let me = self.get_mut();
         let mut inner = me.ctx.inner.borrow_mut();
 
-        match inner.next_consumable_event() {
-            Some(HistoryEvent {
+        // 历史耗尽 = 我们领先于历史：登记命令（幂等）并停在 Pending。
+        let Some(next) = inner.next_awaited_event() else {
+            if !inner.has_activity_command(&me.activity_id) {
+                inner.register_activity(&me.activity_id, &me.activity_type, me.input.clone());
+            }
+            return Poll::Pending;
+        };
+
+        match next {
+            HistoryEvent {
                 event_id,
                 attributes: Event::ActivityTaskScheduled(scheduled),
                 ..
-            }) if scheduled.activity_id == me.activity_id => match inner.next_consumable_event() {
-                Some(HistoryEvent {
-                    attributes: Event::ActivityTaskCompleted(completed),
-                    ..
-                }) if completed.scheduled_event_id == event_id => Poll::Ready(Ok(completed.result)),
-                other => unimplemented!("M1-02 只处理成功的活动往返：{other:?}"),
-            },
-            // 没有可消费的历史 → 登记命令（幂等）并停在 Pending。
-            _ => {
-                if !inner.has_activity_command(&me.activity_id) {
-                    inner.register_activity(&me.activity_id, &me.activity_type, me.input.clone());
+            } if scheduled.activity_id == me.activity_id
+                && scheduled.activity_type == me.activity_type =>
+            {
+                match inner.next_awaited_event() {
+                    Some(HistoryEvent {
+                        attributes: Event::ActivityTaskCompleted(completed),
+                        ..
+                    }) if completed.scheduled_event_id == event_id => {
+                        Poll::Ready(Ok(completed.result))
+                    }
+                    other => unimplemented!("M1-02 只处理成功的活动往返：{other:?}"),
                 }
+            }
+            // 有事件，但不是期望的 ActivityTaskScheduled(id, type) → 非确定性。
+            other => {
+                inner.record_nondeterminism(
+                    other.event_id,
+                    format!(
+                        "ScheduleActivityTask({}, id {})",
+                        me.activity_type, me.activity_id
+                    ),
+                    format!("{:?}", other.attributes.event_type()),
+                );
+                Poll::Ready(Err(WfError {
+                    message: "non-deterministic replay".to_string(),
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SleepFuture {
+    ctx: WorkflowContext,
+    timer_id: String,
+    duration: std::time::Duration,
+}
+
+impl Future for SleepFuture {
+    // `sleep` 不产生值，也不向 workflow 报错：timer 到点就是到点。
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let me = self.get_mut();
+        let mut inner = me.ctx.inner.borrow_mut();
+
+        match inner.next_awaited_event() {
+            // 历史耗尽 = 我们领先于历史：登记 StartTimer 并停在 Pending。
+            None => {
+                inner.register_timer(&me.timer_id, me.duration);
+                Poll::Pending
+            }
+            Some(HistoryEvent {
+                event_id,
+                attributes: Event::TimerStarted(started),
+                ..
+            }) if started.timer_id == me.timer_id
+                && started.start_to_fire_timeout == me.duration =>
+            {
+                match inner.next_awaited_event() {
+                    Some(HistoryEvent {
+                        attributes: Event::TimerFired(fired),
+                        ..
+                    }) if fired.started_event_id == event_id => Poll::Ready(()),
+                    other => todo!("timer 结果不匹配：{other:?}"),
+                }
+            }
+            // 有事件，但不是期望的 TimerStarted(id, duration) → 非确定性。
+            // sleep 的 Output 是 ()，没有 Err 通道：记录到 side channel 后停在 Pending，
+            // replay 在 poll 之后会先查 side channel 并中断本轮。
+            Some(other) => {
+                inner.record_nondeterminism(
+                    other.event_id,
+                    format!("StartTimer({}, {:?})", me.timer_id, me.duration),
+                    format!("{:?}", other.attributes.event_type()),
+                );
                 Poll::Pending
             }
         }

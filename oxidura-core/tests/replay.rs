@@ -7,11 +7,14 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use oxidura_core::WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
 use oxidura_core::command::{Command, CompleteWorkflowExecutionAttrs, ScheduleActivityTaskAttrs};
 use oxidura_core::event::{
-    ActivityTaskCompletedAttrs, ActivityTaskStartedAttrs, Event, HistoryEvent,
-    WorkflowExecutionStartedAttrs, WorkflowTaskCompletedAttrs, WorkflowTaskScheduledAttrs,
-    WorkflowTaskStartedAttrs,
+    ActivityTaskCompletedAttrs, ActivityTaskScheduledAttrs, ActivityTaskStartedAttrs, Event,
+    HistoryEvent, TimerFiredAttrs, TimerStartedAttrs, WorkflowExecutionStartedAttrs,
+    WorkflowTaskCompletedAttrs, WorkflowTaskFailedAttrs, WorkflowTaskScheduledAttrs,
+    WorkflowTaskStartedAttrs, WorkflowTaskTimedOutAttrs,
 };
-use oxidura_core::{Payload, ReplayOutcome, ReplayTaskError, WfError, apply_commands, replay};
+use oxidura_core::{
+    Failure, Payload, ReplayOutcome, ReplayTaskError, TimeoutType, WfError, apply_commands, replay,
+};
 use serde_json::json;
 
 fn now() -> DateTime<Utc> {
@@ -483,5 +486,414 @@ fn workflow_panic_becomes_workflow_task_failure() {
         Err(ReplayTaskError::WorkflowTaskFailed {
             cause: WorkflowWorkerUnhandledFailure
         })
+    );
+}
+
+/// 构造「WFT 失败/超时一次 → 重试 → 提交活动 → 往返 → 新边界」的历史。
+///
+/// `outcome` 是事件 4（两种结局都只占一条事件），所以失败与超时共用同一布局。
+/// 注释约定：跳过 = `is_unawaited` 为真；消费 = 由某个 await 点核对。
+fn history_with_wft_outcome(outcome: Event) -> Vec<HistoryEvent> {
+    let t1 = now();
+    let t2 = t1 + Duration::seconds(30);
+
+    vec![
+        wf_started(1, t1),     // 跳过：启动引导，没有 await 等它
+        wft_scheduled(2, t1),  // 跳过：WFT 生命周期
+        wft_started(3, t1, 2), // 跳过：WFT 生命周期
+        // 跳过：失败/超时的 WFT 记账 —— 被测的那一条。
+        event(4, t1, outcome),
+        wft_scheduled(5, t1),  // 跳过：重试
+        wft_started(6, t1, 5), // 跳过：重试
+        // 跳过：提交命令的 WFT；命令本身由事件 8 认领。
+        event(
+            7,
+            t1,
+            Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+                scheduled_event_id: 5,
+                started_event_id: 6,
+                identity: "worker".to_string(),
+            })),
+        ),
+        // 消费：`execute_activity("charge").await` 核对 activity_id == "0"。
+        event(
+            8,
+            t1,
+            Event::ActivityTaskScheduled(Box::new(ActivityTaskScheduledAttrs {
+                activity_id: "0".to_string(),
+                activity_type: "charge".to_string(),
+                task_queue: "activities".to_string(),
+                input: json!("order-42"),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                heartbeat_timeout: None,
+                workflow_task_completed_event_id: 7,
+            })),
+        ),
+        // 跳过：activity worker 认领；没有 await 等它。
+        event(
+            9,
+            t1,
+            Event::ActivityTaskStarted(Box::new(ActivityTaskStartedAttrs {
+                scheduled_event_id: 8,
+                identity: "activity-worker".to_string(),
+                attempt: 1,
+                last_failure: None,
+            })),
+        ),
+        // 消费：同一个 await 核对 scheduled_event_id == 8，取回 "charged"。
+        event(
+            10,
+            t2,
+            Event::ActivityTaskCompleted(Box::new(ActivityTaskCompletedAttrs {
+                result: json!("charged"),
+                scheduled_event_id: 8,
+                started_event_id: 9,
+                identity: "activity-worker".to_string(),
+            })),
+        ),
+        wft_scheduled(11, t2), // 跳过：下一轮调度
+        // 跳过：本轮重放边界；`ctx.now()` 取它的 event_time（`WorkflowContext::new`）。
+        wft_started(12, t2, 11),
+    ]
+}
+
+fn assert_engine_event_skipped(history: &[HistoryEvent]) {
+    let result = replay(history, 10, |ctx| async move {
+        ctx.execute_activity("charge", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!("done"))
+    });
+
+    assert_eq!(
+        result,
+        Ok(ReplayOutcome::Completed(vec![
+            Command::CompleteWorkflowExecution(Box::new(CompleteWorkflowExecutionAttrs {
+                result: json!("done"),
+            })),
+        ])),
+        "引擎事件应当被跨过，活动结果照常回到 await 点"
+    );
+}
+
+#[test]
+fn skip_whitelist_workflow_task_failed() {
+    let history = history_with_wft_outcome(Event::WorkflowTaskFailed(Box::new(
+        WorkflowTaskFailedAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            cause: WorkflowWorkerUnhandledFailure,
+            failure: Failure {
+                message: "worker crashed".to_string(),
+            },
+            identity: "worker".to_string(),
+        },
+    )));
+
+    assert_engine_event_skipped(&history);
+}
+
+#[test]
+fn skip_whitelist_workflow_task_timed_out() {
+    let history = history_with_wft_outcome(Event::WorkflowTaskTimedOut(Box::new(
+        WorkflowTaskTimedOutAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            timeout_type: TimeoutType::StartToClose,
+        },
+    )));
+
+    assert_engine_event_skipped(&history);
+}
+
+/// 旧代码两轮：charge（位置 0）→ notify（位置 1）。
+///
+/// 事件 1–15；事件 5 是 charge 的 `ActivityTaskScheduled`，事件 11 是 notify 的。
+fn two_round_history() -> Vec<HistoryEvent> {
+    let t1 = now();
+    let t2 = t1 + Duration::seconds(30);
+    let t3 = t1 + Duration::seconds(60);
+
+    let mut history = minimal_fixture(1, t1);
+    history.push(event(
+        4,
+        t1,
+        Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            identity: "worker".to_string(),
+        })),
+    ));
+    let charge = Command::ScheduleActivityTask(Box::new(ScheduleActivityTaskAttrs {
+        activity_id: "0".to_string(),
+        activity_type: "charge".to_string(),
+        task_queue: "activities".to_string(),
+        input: json!("order-42"),
+        schedule_to_close_timeout: None,
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: None,
+        heartbeat_timeout: None,
+    }));
+    history.extend(apply_commands(4, 4, t1, &[charge]));
+    history.push(event(
+        6,
+        t1,
+        Event::ActivityTaskStarted(Box::new(ActivityTaskStartedAttrs {
+            scheduled_event_id: 5,
+            identity: "activities-worker".to_string(),
+            attempt: 1,
+            last_failure: None,
+        })),
+    ));
+    history.push(event(
+        7,
+        t2,
+        Event::ActivityTaskCompleted(Box::new(ActivityTaskCompletedAttrs {
+            result: json!("charged"),
+            scheduled_event_id: 5,
+            started_event_id: 6,
+            identity: "activities-worker".to_string(),
+        })),
+    ));
+
+    // 第二轮：notify（位置 1）。
+    history.push(wft_scheduled(8, t2));
+    history.push(wft_started(9, t2, 8));
+    history.push(event(
+        10,
+        t2,
+        Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+            scheduled_event_id: 8,
+            started_event_id: 9,
+            identity: "worker".to_string(),
+        })),
+    ));
+    let notify = Command::ScheduleActivityTask(Box::new(ScheduleActivityTaskAttrs {
+        activity_id: "1".to_string(),
+        activity_type: "notify".to_string(),
+        task_queue: "activities".to_string(),
+        input: json!("order-42"),
+        schedule_to_close_timeout: None,
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: None,
+        heartbeat_timeout: None,
+    }));
+    history.extend(apply_commands(10, 10, t2, &[notify]));
+    history.push(event(
+        12,
+        t2,
+        Event::ActivityTaskStarted(Box::new(ActivityTaskStartedAttrs {
+            scheduled_event_id: 11,
+            identity: "activities-worker".to_string(),
+            attempt: 1,
+            last_failure: None,
+        })),
+    ));
+    history.push(event(
+        13,
+        t3,
+        Event::ActivityTaskCompleted(Box::new(ActivityTaskCompletedAttrs {
+            result: json!("notified"),
+            scheduled_event_id: 11,
+            started_event_id: 12,
+            identity: "activities-worker".to_string(),
+        })),
+    ));
+
+    history.push(wft_scheduled(14, t3));
+    history.push(wft_started(15, t3, 14));
+
+    history
+}
+
+#[test]
+fn nondeterminism_reordered_activities() {
+    let history = two_round_history();
+
+    let result = replay(&history, 3, |ctx| async move {
+        let first = ctx.execute_activity("notify", json!("order-42")).await?;
+        let second = ctx.execute_activity("charge", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!({"notify": first, "charge": second}))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism { at_event_id: 5, .. }),
+        ),
+        "第一个 await 期望 notify(id 0)，历史在事件 5 是 charge(id 0)；得到 {result:?}"
+    )
+}
+
+#[test]
+fn nondeterminism_removed_activity() {
+    let history = two_round_history();
+
+    // 新代码把第二个活动删了：只调 charge 就闭合。
+    let result = replay(&history, 10, |ctx| async move {
+        ctx.execute_activity("charge", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!(null))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism {
+                at_event_id: 11,
+                ..
+            })
+        ),
+        "charge 消费完后，事件 11 的 notify 还没被消费；得到 {result:?}"
+    );
+}
+
+#[test]
+fn nondeterminism_added_activity() {
+    let history = two_round_history();
+
+    // 新代码在 charge 和 notify 之间插了一个 pack：位置 1 从 notify 变成 pack。
+    let result = replay(&history, 20, |ctx| async move {
+        ctx.execute_activity("charge", json!("order-42")).await?;
+        ctx.execute_activity("pack", json!("order-42")).await?;
+        ctx.execute_activity("notify", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!(null))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism {
+                at_event_id: 11,
+                ..
+            })
+        ),
+        "位置 1 期望 pack，历史在事件 11 是 notify；得到 {result:?}"
+    );
+}
+
+#[test]
+fn activities_poll_is_idempotent() {
+    let t1 = now();
+    let history = minimal_fixture(1, t1);
+    let outcome = replay(&history, 10, |ctx| async move {
+        let mut act = pin!(ctx.execute_activity("charge", json!("order-42")));
+        std::future::poll_fn(|cx| {
+            let _ = act.as_mut().poll(cx);
+            let _ = act.as_mut().poll(cx);
+            Poll::<()>::Pending
+        })
+        .await;
+        Ok::<Payload, WfError>(json!(null))
+    })
+    .unwrap();
+
+    let ReplayOutcome::Blocked(commands) = outcome else {
+        panic!("应当 Blocked，得到 {outcome:?}")
+    };
+    assert_eq!(
+        commands.len(),
+        1,
+        "同一个 ActivityFuture 被 poll 两次只登记一条命令"
+    )
+}
+
+#[test]
+fn replay_blocks_and_emits_start_timer() {
+    let t1 = now();
+    let history = minimal_fixture(1, t1);
+
+    let outcome = replay(&history, 10, |ctx| async move {
+        let _ = ctx.sleep(std::time::Duration::from_secs(30)).await;
+        Ok::<Payload, WfError>(json!(null))
+    })
+    .unwrap();
+
+    let ReplayOutcome::Blocked(commands) = outcome else {
+        panic!("没有 timer 历史，应当 Blocked，得到 {outcome:?}");
+    };
+    assert_eq!(commands.len(), 1, "应当正好登记一条命令");
+    let Command::StartTimer(timer) = &commands[0] else {
+        panic!("应当是 StartTimer，得到 {:?}", commands[0]);
+    };
+    assert_eq!(timer.timer_id, "0", "timer_id 由每轮 seq 派生");
+    assert_eq!(
+        timer.start_to_fire_timeout,
+        std::time::Duration::from_secs(30)
+    );
+}
+
+/// 历史：一次 30s 的 timer 往返（`TimerStarted` 在事件 5，`TimerFired` 在 6）。
+fn timer_history() -> Vec<HistoryEvent> {
+    let t1 = now();
+    let t2 = t1 + Duration::seconds(30);
+
+    let mut history = minimal_fixture(1, t1);
+    history.push(event(
+        4,
+        t1,
+        Event::WorkflowTaskCompleted(Box::new(WorkflowTaskCompletedAttrs {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            identity: "worker".to_string(),
+        })),
+    ));
+    history.push(event(
+        5,
+        t1,
+        Event::TimerStarted(Box::new(TimerStartedAttrs {
+            timer_id: "0".to_string(),
+            start_to_fire_timeout: std::time::Duration::from_secs(30),
+            workflow_task_completed_event_id: 4,
+        })),
+    ));
+    history.push(event(
+        6,
+        t2,
+        Event::TimerFired(Box::new(TimerFiredAttrs {
+            timer_id: "0".to_string(),
+            started_event_id: 5,
+        })),
+    ));
+    history.push(wft_scheduled(7, t2));
+    history.push(wft_started(8, t2, 7));
+
+    history
+}
+
+#[test]
+fn replay_consumes_timer() {
+    let history = timer_history();
+
+    let result = replay(&history, 10, |ctx| async move {
+        ctx.sleep(std::time::Duration::from_secs(30)).await;
+        Ok::<Payload, WfError>(json!("done"))
+    });
+
+    assert_eq!(
+        result,
+        Ok(ReplayOutcome::Completed(vec![
+            Command::CompleteWorkflowExecution(Box::new(CompleteWorkflowExecutionAttrs {
+                result: json!("done"),
+            })),
+        ]))
+    );
+}
+
+#[test]
+fn nondeterminism_changed_timer_duration() {
+    let history = timer_history();
+
+    // 新代码把 30s 改成了 60s。
+    let result = replay(&history, 10, |ctx| async move {
+        ctx.sleep(std::time::Duration::from_secs(60)).await;
+        Ok::<Payload, WfError>(json!("done"))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism { at_event_id: 5, .. })
+        ),
+        "历史在事件 5 是 30s 的 TimerStarted，新代码 sleep 60s；得到 {result:?}"
     );
 }

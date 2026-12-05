@@ -24,9 +24,18 @@ pub enum ReplayOutcome {
 /// 引擎级失败。workflow 自己的 `Err` 不在这里 —— 它是 `FailWorkflowExecution` 命令。
 #[derive(Debug, PartialEq)]
 pub enum ReplayTaskError {
-    PollBudgetExceeded { limit: usize },
+    PollBudgetExceeded {
+        limit: usize,
+    },
     PendingCommandAtClose,
-    WorkflowTaskFailed { cause: WorkflowTaskFailedCause },
+    WorkflowTaskFailed {
+        cause: WorkflowTaskFailedCause,
+    },
+    NonDeterminism {
+        at_event_id: i64,
+        expected: String,
+        actual: String,
+    },
 }
 
 /// 把一段历史重放一轮，产出本轮命令（未物化）。
@@ -65,36 +74,52 @@ where
 
         let polled = catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut task_cx)));
         match polled {
-            Ok(poll) => match poll {
-                Poll::Ready(Ok(result)) => {
-                    if inspector.has_pending_commands() {
-                        return Err(ReplayTaskError::PendingCommandAtClose);
+            Ok(poll) => {
+                if let Some(nd) = inspector.take_nondeterminism() {
+                    return Err(ReplayTaskError::NonDeterminism {
+                        at_event_id: nd.at_event_id,
+                        expected: nd.expected,
+                        actual: nd.actual,
+                    });
+                }
+                match poll {
+                    Poll::Ready(Ok(result)) => {
+                        if inspector.has_pending_commands() {
+                            return Err(ReplayTaskError::PendingCommandAtClose);
+                        }
+                        if let Some(event) = inspector.next_unconsumed_event() {
+                            return Err(ReplayTaskError::NonDeterminism {
+                                at_event_id: event.event_id,
+                                expected: "workflow closed with all events consumed".to_string(),
+                                actual: format!("unconsumed {:?}", event.attributes.event_type()),
+                            });
+                        }
+                        return Ok(ReplayOutcome::Completed(vec![
+                            Command::CompleteWorkflowExecution(Box::new(
+                                CompleteWorkflowExecutionAttrs { result },
+                            )),
+                        ]));
                     }
-                    return Ok(ReplayOutcome::Completed(vec![
-                        Command::CompleteWorkflowExecution(Box::new(
-                            CompleteWorkflowExecutionAttrs { result },
-                        )),
-                    ]));
-                }
-                Poll::Ready(Err(err)) => {
-                    if inspector.has_pending_commands() {
-                        return Err(ReplayTaskError::PendingCommandAtClose);
+                    Poll::Ready(Err(err)) => {
+                        if inspector.has_pending_commands() {
+                            return Err(ReplayTaskError::PendingCommandAtClose);
+                        }
+                        return Ok(ReplayOutcome::Completed(vec![
+                            Command::FailWorkflowExecution(Box::new(FailWorkflowExecutionAttrs {
+                                failure: Failure {
+                                    message: err.message,
+                                },
+                            })),
+                        ]));
                     }
-                    return Ok(ReplayOutcome::Completed(vec![
-                        Command::FailWorkflowExecution(Box::new(FailWorkflowExecutionAttrs {
-                            failure: Failure {
-                                message: err.message,
-                            },
-                        })),
-                    ]));
+                    Poll::Pending if !wake.0.load(Ordering::SeqCst) => {
+                        return Ok(ReplayOutcome::Blocked(inspector.take_commands()));
+                    }
+                    Poll::Pending => {
+                        // 被请求唤醒 → 继续；预算在循环头部检查。
+                    }
                 }
-                Poll::Pending if !wake.0.load(Ordering::SeqCst) => {
-                    return Ok(ReplayOutcome::Blocked(inspector.take_commands()));
-                }
-                Poll::Pending => {
-                    // 被请求唤醒 → 继续；预算在循环头部检查。
-                }
-            },
+            }
             Err(_) => {
                 return Err(ReplayTaskError::WorkflowTaskFailed {
                     cause: WorkflowWorkerUnhandledFailure,

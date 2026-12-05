@@ -798,8 +798,8 @@ fn replay_blocks_and_emits_start_timer() {
     );
 }
 
-#[test]
-fn replay_consumes_timer() {
+/// 历史：一次 30s 的 timer 往返（`TimerStarted` 在事件 5，`TimerFired` 在 6）。
+fn timer_history() -> Vec<HistoryEvent> {
     let t1 = now();
     let t2 = t1 + Duration::seconds(30);
 
@@ -833,6 +833,13 @@ fn replay_consumes_timer() {
     history.push(wft_scheduled(7, t2));
     history.push(wft_started(8, t2, 7));
 
+    history
+}
+
+#[test]
+fn replay_consumes_timer() {
+    let history = timer_history();
+
     let result = replay(&history, 10, |ctx| async move {
         ctx.sleep(std::time::Duration::from_secs(30)).await;
         Ok::<Payload, WfError>(json!("done"))
@@ -845,5 +852,24 @@ fn replay_consumes_timer() {
                 result: json!("done"),
             })),
         ]))
+    );
+}
+
+#[test]
+fn nondeterminism_changed_timer_duration() {
+    let history = timer_history();
+
+    // 新代码把 30s 改成了 60s。
+    let result = replay(&history, 10, |ctx| async move {
+        ctx.sleep(std::time::Duration::from_secs(60)).await;
+        Ok::<Payload, WfError>(json!("done"))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism { at_event_id: 5, .. })
+        ),
+        "历史在事件 5 是 30s 的 TimerStarted，新代码 sleep 60s；得到 {result:?}"
     );
 }

@@ -298,14 +298,28 @@ impl Future for SleepFuture {
                 event_id,
                 attributes: Event::TimerStarted(started),
                 ..
-            }) if started.timer_id == me.timer_id => match inner.next_awaited_event() {
-                Some(HistoryEvent {
-                    attributes: Event::TimerFired(fired),
-                    ..
-                }) if fired.started_event_id == event_id => Poll::Ready(()),
-                other => todo!("timer 结果不匹配：{other:?}"),
-            },
-            other => todo!("timer 匹配失败：{other:?}"),
+            }) if started.timer_id == me.timer_id
+                && started.start_to_fire_timeout == me.duration =>
+            {
+                match inner.next_awaited_event() {
+                    Some(HistoryEvent {
+                        attributes: Event::TimerFired(fired),
+                        ..
+                    }) if fired.started_event_id == event_id => Poll::Ready(()),
+                    other => todo!("timer 结果不匹配：{other:?}"),
+                }
+            }
+            // 有事件，但不是期望的 TimerStarted(id, duration) → 非确定性。
+            // sleep 的 Output 是 ()，没有 Err 通道：记录到 side channel 后停在 Pending，
+            // replay 在 poll 之后会先查 side channel 并中断本轮。
+            Some(other) => {
+                inner.record_nondeterminism(
+                    other.event_id,
+                    format!("StartTimer({}, {:?})", me.timer_id, me.duration),
+                    format!("{:?}", other.attributes.event_type()),
+                );
+                Poll::Pending
+            }
         }
     }
 }

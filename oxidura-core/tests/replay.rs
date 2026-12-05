@@ -748,6 +748,30 @@ fn nondeterminism_removed_activity() {
 }
 
 #[test]
+fn nondeterminism_added_activity() {
+    let history = two_round_history();
+
+    // 新代码在 charge 和 notify 之间插了一个 pack：位置 1 从 notify 变成 pack。
+    let result = replay(&history, 20, |ctx| async move {
+        ctx.execute_activity("charge", json!("order-42")).await?;
+        ctx.execute_activity("pack", json!("order-42")).await?;
+        ctx.execute_activity("notify", json!("order-42")).await?;
+        Ok::<Payload, WfError>(json!(null))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReplayTaskError::NonDeterminism {
+                at_event_id: 11,
+                ..
+            })
+        ),
+        "位置 1 期望 pack，历史在事件 11 是 notify；得到 {result:?}"
+    );
+}
+
+#[test]
 fn activities_poll_is_idempotent() {
     let t1 = now();
     let history = minimal_fixture(1, t1);
